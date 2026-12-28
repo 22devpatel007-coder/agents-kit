@@ -1,0 +1,19 @@
+{
+  "name": "frontend-qa-kit",
+  "version": "1.0.0",
+  "description": "Multi-CLI, multi-stack frontend QA & production hardening agent team with deterministic audits, schema/grounding checks, git rollback guards, run tracing, and evals.",
+  "type": "module",
+  "bin": {
+    "frontend-qa": "./bin/qa-team.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "audit": "node ./scripts/audit.mjs",
+    "qa": "node ./bin/qa-team.mjs",
+    "eval": "node ./scripts/run-evals.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "license": "MIT"
+}

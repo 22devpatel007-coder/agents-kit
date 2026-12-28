@@ -1,0 +1,8 @@
+node_modules/
+.qa-runs/
+qa-report/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store

@@ -1,0 +1,1 @@
+{ "name": "eval-tw-buggy", "dependencies": { "react": "^19.0.0", "tailwindcss": "^4.0.0" } }
