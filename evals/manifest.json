@@ -1,0 +1,53 @@
+{
+  "fixtures": [
+    {
+      "name": "react-mern-buggy",
+      "dir": "evals/fixtures/react-mern-buggy",
+      "expectedStacks": ["react-mern"],
+      "expectPass": false,
+      "mustDetectRuleIds": ["REACT-01-EFFECT-FETCH", "CORE-02-UNCHECKED-FETCH", "CORE-09-SUPPRESSION"]
+    },
+    {
+      "name": "react-mern-clean",
+      "dir": "evals/fixtures/react-mern-clean",
+      "expectedStacks": ["react-mern"],
+      "expectPass": true,
+      "mustDetectRuleIds": []
+    },
+    {
+      "name": "nextjs-buggy",
+      "dir": "evals/fixtures/nextjs-buggy",
+      "expectedStacks": ["nextjs", "react-mern"],
+      "expectPass": false,
+      "mustDetectRuleIds": ["REACT-05-DANGEROUS-HTML", "CORE-04-IMG-ALT"]
+    },
+    {
+      "name": "vue-buggy",
+      "dir": "evals/fixtures/vue-buggy",
+      "expectedStacks": ["vue"],
+      "expectPass": false,
+      "mustDetectRuleIds": ["VUE-05-V-HTML", "VUE-04-VIF-VFOR"]
+    },
+    {
+      "name": "tailwind-buggy",
+      "dir": "evals/fixtures/tailwind-buggy",
+      "expectedStacks": ["tailwind", "react-mern"],
+      "expectPass": false,
+      "mustDetectRuleIds": ["TW-01-DYNAMIC-CLASS"]
+    },
+    {
+      "name": "vanilla-buggy",
+      "dir": "evals/fixtures/vanilla-buggy",
+      "expectedStacks": ["vanilla-web"],
+      "expectPass": false,
+      "mustDetectRuleIds": ["VANILLA-01-INNER-HTML", "CORE-07-HTML-VIEWPORT", "CORE-05-BLANK-NOOPENER"]
+    },
+    {
+      "name": "vanilla-clean",
+      "dir": "evals/fixtures/vanilla-clean",
+      "expectedStacks": ["vanilla-web"],
+      "expectPass": true,
+      "mustDetectRuleIds": []
+    }
+  ]
+}
