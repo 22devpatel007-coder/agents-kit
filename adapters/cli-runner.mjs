@@ -4,50 +4,74 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 
 /**
- * Multi-CLI adapter supporting:
- * - claude  (Claude Code CLI: `claude -p`)
- * - codex   (OpenAI Codex CLI: `codex exec`)
- * - gemini  (Gemini CLI: `gemini -p`)
- * - agy     (Antigravity CLI: `agy -p`)
- * - api     (Direct OpenAI-compatible HTTP endpoint via env vars)
- * - custom  (Any CLI via `--cmd` template supporting {{promptFile}} and {{mode}})
- * - prompt  (Zero-CLI mode: saves ready-to-paste prompt files)
+ * Multi-CLI adapter supporting verified headless flags & JSON envelopes:
+ * - claude  (Claude Code CLI: `claude -p --output-format json --bare`)
+ * - codex   (OpenAI Codex CLI: `codex exec --json --sandbox ... --output-schema`)
+ * - agy     (Antigravity CLI: `agy -p --output-format json --mode plan --effort ...`)
+ * - gemini  (Gemini CLI: `gemini -p --output-format json --approval-mode ...`)
+ * - api     (OpenAI-compatible HTTP endpoint — read/proposal only)
+ * - custom  (Template via `--cmd` supporting {{promptFile}}, {{schemaFile}}, {{mode}}, {{role}}, {{model}})
+ * - prompt  (Zero-CLI handoff pack mode)
  */
 
+const SOFT_DENY_REGEX = /(?:soft-denied|requires approval|permission denied|not allowed in headless)/i;
+
 const CLI_BUILDERS = {
-  claude: (prompt, mode) => ({
-    cmd: "claude",
-    args: [
+  claude: (prompt, mode, opts = {}) => {
+    const args = [
       "-p",
       prompt,
       "--output-format",
       "json",
+      "--bare",
       "--allowedTools",
       mode === "read" ? "Read,Grep,Glob" : "Read,Edit,Write,Bash,Grep,Glob",
       "--permission-mode",
       "dontAsk",
       "--max-turns",
       mode === "read" ? "8" : "20",
-    ],
-  }),
-  codex: (prompt, mode) => ({
-    cmd: "codex",
-    args: [
+    ];
+    if (opts.model) args.push("--model", opts.model);
+    if (opts.schemaFile) args.push("--json-schema", fs.readFileSync(opts.schemaFile, "utf8"));
+    return { cmd: "claude", args };
+  },
+  codex: (prompt, mode, opts = {}) => {
+    const args = [
       "exec",
       prompt,
       "--json",
       "--sandbox",
       mode === "read" ? "read-only" : "workspace-write",
-    ],
-  }),
-  gemini: (prompt) => ({
-    cmd: "gemini",
-    args: ["-p", prompt, "--output-format", "json"],
-  }),
-  agy: (prompt) => ({
-    cmd: "agy",
-    args: ["-p", prompt, "--output-format", "json"],
-  }),
+    ];
+    if (opts.model) args.push("--model", opts.model);
+    if (opts.schemaFile) args.push("--output-schema", opts.schemaFile);
+    return { cmd: "codex", args };
+  },
+  agy: (prompt, mode, opts = {}) => {
+    const args = ["-p", prompt, "--output-format", "json"];
+    if (mode === "read") {
+      args.push("--mode", "plan");
+    }
+    if (opts.model) args.push("--model", opts.model);
+    if (opts.effort) {
+      args.push("--effort", opts.effort);
+    } else if (mode === "read") {
+      // Pin lower thinking effort on read/audit roles to curb thinking-token overhead
+      args.push("--effort", "medium");
+    }
+    if (opts.timeoutMs) {
+      args.push("--print-timeout", `${Math.max(30, Math.ceil(opts.timeoutMs / 1000))}s`);
+    }
+    if (opts.schemaFile) args.push("--json-schema", opts.schemaFile);
+    return { cmd: "agy", args };
+  },
+  gemini: (prompt, mode, opts = {}) => {
+    const args = ["-p", prompt, "--output-format", "json"];
+    // Gemini CLI: plan for read-only; auto_edit approves edits only (leaves no shell tool)
+    args.push("--approval-mode", mode === "read" ? "plan" : "auto_edit");
+    if (opts.model) args.push("--model", opts.model);
+    return { cmd: "gemini", args };
+  },
 };
 
 export function listSupportedClis() {
@@ -92,7 +116,7 @@ function runProcess(cmd, args, { cwd, timeoutMs = 180_000, useShell = false } = 
       settled = true;
       clearTimeout(timer);
       if (code === 0) {
-        resolve(stdout);
+        resolve({ stdout, stderr, exitCode: code });
       } else {
         reject(new Error(`${cmd} exited with code ${code}: ${stderr.slice(0, 500) || stdout.slice(0, 500)}`));
       }
@@ -100,10 +124,15 @@ function runProcess(cmd, args, { cwd, timeoutMs = 180_000, useShell = false } = 
   });
 }
 
-async function runDirectApi(prompt, { timeoutMs = 180_000 } = {}) {
+async function runDirectApi(prompt, { timeoutMs = 180_000, mode = "read", model: modelOverride = "" } = {}) {
+  if (mode === "write") {
+    throw new Error(
+      'Adapter "api" is text-only and cannot edit files directly. Use it for read/filter/proposal roles (or switch writer roles to claude/codex/agy/custom).'
+    );
+  }
   const baseUrl = (process.env.QA_API_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
   const apiKey = process.env.QA_API_KEY || process.env.OPENAI_API_KEY || "";
-  const model = process.env.QA_API_MODEL || "gpt-4o-mini";
+  const model = modelOverride || process.env.QA_API_MODEL || "gpt-4o-mini";
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -134,13 +163,50 @@ async function runDirectApi(prompt, { timeoutMs = 180_000 } = {}) {
     const data = await res.json();
     const content = data?.choices?.[0]?.message?.content;
     if (!content) throw new Error("API response missing choices[0].message.content");
-    return content;
+    return { stdout: content, stderr: "", apiUsage: data.usage ?? null };
   } finally {
     clearTimeout(timer);
   }
 }
 
-export async function runWithAdapter({
+/**
+ * Guard against documented CLI edge cases:
+ * - Claude Code issue #36811: `--output-format json` occasionally omits `result`.
+ * - Antigravity CLI headless mode: soft-denied tools still exit 0 with stderr notice.
+ */
+function inspectCliOutput(adapter, stdout, stderr) {
+  const softDenied = SOFT_DENY_REGEX.test(stderr || "");
+  if (adapter === "claude") {
+    try {
+      const parsed = JSON.parse(String(stdout).trim());
+      if (parsed && typeof parsed === "object" && !("result" in parsed) && !("structured_output" in parsed)) {
+        throw new Error('Claude Code JSON envelope missing "result" and "structured_output" fields (known CLI edge case #36811).');
+      }
+      if (parsed?.subtype && parsed.subtype !== "success") {
+        throw new Error(`Claude Code terminated with subtype "${parsed.subtype}".`);
+      }
+    } catch (err) {
+      if (/missing "result"|terminated with subtype/.test(err.message)) throw err;
+    }
+  }
+  if (adapter === "agy") {
+    try {
+      const parsed = JSON.parse(String(stdout).trim());
+      if (parsed?.status && parsed.status !== "SUCCESS") {
+        throw new Error(`agy returned status "${parsed.status}": ${parsed.error || "unknown error"}`);
+      }
+    } catch (err) {
+      if (/agy returned status/.test(err.message)) throw err;
+    }
+  }
+  return { softDenied };
+}
+
+/**
+ * Runs an adapter and returns full metadata (`raw`, `stderr`, `apiUsage`, `softDenied`)
+ * so the token tracker and orchestrator can inspect exact usage and denials.
+ */
+export async function runAdapterWithMeta({
   adapter,
   prompt,
   cwd,
@@ -150,41 +216,65 @@ export async function runWithAdapter({
   customCmd = "",
   timeoutMs = 180_000,
   mockHandler = null,
+  jsonSchema = null,
+  model = "",
+  effort = "",
 }) {
   if (adapter === "mock") {
     if (typeof mockHandler !== "function") {
       throw new Error("Mock adapter requires a mockHandler function.");
     }
-    return mockHandler({ role, mode, prompt, cwd, attempt });
+    const out = await mockHandler({ role, mode, prompt, cwd, attempt, model });
+    if (out && typeof out === "object" && "raw" in out && "usage" in out) {
+      return { raw: out.raw, stderr: "", mockUsage: out.usage, softDenied: false };
+    }
+    return { raw: out, stderr: "", mockUsage: null, softDenied: false };
   }
 
   if (adapter === "api") {
-    return runDirectApi(prompt, { timeoutMs });
+    const res = await runDirectApi(prompt, { timeoutMs, mode, model });
+    return { raw: res.stdout, stderr: res.stderr, apiUsage: res.apiUsage, softDenied: false };
   }
 
-  if (adapter === "custom") {
-    if (!customCmd) {
-      throw new Error('Adapter "custom" requires --cmd template (e.g. --cmd "mycli run --file {{promptFile}}").');
+  const tmpDir = jsonSchema || adapter === "custom" ? fs.mkdtempSync(path.join(os.tmpdir(), "fqa-run-")) : null;
+  let schemaFile = null;
+  try {
+    if (jsonSchema && tmpDir) {
+      schemaFile = path.join(tmpDir, `${role}-schema.json`);
+      fs.writeFileSync(schemaFile, JSON.stringify(jsonSchema), "utf8");
     }
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "fqa-prompt-"));
-    const promptFile = path.join(tmpDir, `${role}-attempt-${attempt}.md`);
-    fs.writeFileSync(promptFile, prompt, "utf8");
-    try {
+
+    if (adapter === "custom") {
+      if (!customCmd) {
+        throw new Error('Adapter "custom" requires --cmd template (e.g. --cmd "mycli run --file {{promptFile}}").');
+      }
+      const promptFile = path.join(tmpDir, `${role}-attempt-${attempt}.md`);
+      fs.writeFileSync(promptFile, prompt, "utf8");
       const command = customCmd
         .replaceAll("{{promptFile}}", JSON.stringify(promptFile))
+        .replaceAll("{{schemaFile}}", schemaFile ? JSON.stringify(schemaFile) : '""')
         .replaceAll("{{mode}}", mode)
-        .replaceAll("{{role}}", role);
-      return await runProcess(command, [], { cwd, timeoutMs, useShell: true });
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+        .replaceAll("{{role}}", role)
+        .replaceAll("{{model}}", model || "");
+      const res = await runProcess(command, [], { cwd, timeoutMs, useShell: true });
+      return { raw: res.stdout, stderr: res.stderr, softDenied: SOFT_DENY_REGEX.test(res.stderr) };
     }
-  }
 
-  const builder = CLI_BUILDERS[adapter];
-  if (!builder) {
-    throw new Error(`Unsupported CLI adapter "${adapter}". Supported: ${listSupportedClis().join(", ")}`);
-  }
+    const builder = CLI_BUILDERS[adapter];
+    if (!builder) {
+      throw new Error(`Unsupported CLI adapter "${adapter}". Supported: ${listSupportedClis().join(", ")}`);
+    }
 
-  const { cmd, args } = builder(prompt, mode);
-  return runProcess(cmd, args, { cwd, timeoutMs });
+    const { cmd, args } = builder(prompt, mode, { schemaFile, model, effort, timeoutMs });
+    const res = await runProcess(cmd, args, { cwd, timeoutMs });
+    const { softDenied } = inspectCliOutput(adapter, res.stdout, res.stderr);
+    return { raw: res.stdout, stderr: res.stderr, softDenied };
+  } finally {
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+export async function runWithAdapter(options) {
+  const res = await runAdapterWithMeta(options);
+  return res.raw;
 }

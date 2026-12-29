@@ -8,22 +8,47 @@ import { detectSecretsInText, isSensitiveFile, redactSecrets } from "../lib/secr
 
 const CODE_EXTENSIONS = new Set([".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue", ".html", ".htm", ".css"]);
 
+function lineAt(content, index) {
+  return content.slice(0, index).split(/\r?\n/).length;
+}
+
 const STATIC_RULES = [
   {
     id: "CORE-05-BLANK-NOOPENER",
     severity: "major",
     stacks: ["all"],
     exts: [".html", ".htm", ".jsx", ".tsx", ".vue"],
-    regex: /target\s*=\s*["']_blank["'](?![^>]*rel\s*=\s*["'][^"']*noopener)/i,
-    message: 'Link uses target="_blank" without rel="noopener noreferrer".',
+    multilineCheck(content) {
+      const hits = [];
+      const regex = /<a\b[^>]*\btarget\s*=\s*["']_blank["'][^>]*>/gis;
+      let m;
+      while ((m = regex.exec(content)) !== null) {
+        if (!/\brel\s*=\s*["'][^"']*\bnoopener\b/i.test(m[0])) {
+          hits.push({ line: lineAt(content, m.index), message: 'Link uses target="_blank" without rel="noopener noreferrer".' });
+        }
+      }
+      return hits;
+    },
   },
   {
     id: "CORE-04-IMG-ALT",
     severity: "major",
     stacks: ["all"],
     exts: [".html", ".htm", ".jsx", ".tsx", ".vue"],
-    regex: /<img\b(?![^>]*\balt\s*=)[^>]*>/i,
-    message: "<img> tag is missing an alt attribute.",
+    multilineCheck(content) {
+      const hits = [];
+      const regex = /<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gis;
+      let m;
+      while ((m = regex.exec(content)) !== null) {
+        const tag = m[0];
+        // Ignore spread props like <img {...props} />
+        if (/\{\s*\.\.\./.test(tag)) continue;
+        if (!/\balt\s*=/i.test(tag)) {
+          hits.push({ line: lineAt(content, m.index), message: "<img> tag is missing an alt attribute." });
+        }
+      }
+      return hits;
+    },
   },
   {
     id: "CORE-09-SUPPRESSION",
@@ -53,9 +78,8 @@ const STATIC_RULES = [
       while ((m = regex.exec(content)) !== null) {
         const windowText = content.slice(m.index, m.index + 380);
         if (!/AbortController|signal\s*:/.test(windowText)) {
-          const line = content.slice(0, m.index).split(/\r?\n/).length;
           matches.push({
-            line,
+            line: lineAt(content, m.index),
             message: "Data fetch inside useEffect lacks AbortController cleanup (risk of race conditions/leaks).",
           });
         }
@@ -70,6 +94,54 @@ const STATIC_RULES = [
     exts: [".jsx", ".tsx", ".js", ".ts"],
     regex: /dangerouslySetInnerHTML\s*=/,
     message: "dangerouslySetInnerHTML used — verify strict sanitization (e.g. DOMPurify) to prevent XSS.",
+  },
+  {
+    id: "NEXT-01-USE-CLIENT-PAGE",
+    severity: "major",
+    stacks: ["nextjs"],
+    exts: [".jsx", ".tsx", ".js", ".ts"],
+    multilineCheck(content, relPath) {
+      if (!/(^|\/)(?:app\/.*\/)?(?:page|layout)\.[jt]sx?$/.test(relPath)) return [];
+      const firstLines = content.split(/\r?\n/).slice(0, 5).join("\n");
+      if (/^\s*["']use client["']/m.test(firstLines)) {
+        return [{
+          line: 1,
+          message: 'Entire Next.js page/layout marked "use client"; push "use client" down to small interactive leaf components.',
+        }];
+      }
+      return [];
+    },
+  },
+  {
+    id: "NEXT-02-HYDRATION-RISK",
+    severity: "major",
+    stacks: ["nextjs"],
+    exts: [".jsx", ".tsx", ".js", ".ts"],
+    multilineCheck(content) {
+      if (/useEffect\s*\(/.test(content) && !/return\s*\([\s\S]*?(?:Date\.now|Math\.random|localStorage\.)/.test(content)) {
+        return [];
+      }
+      const hits = [];
+      const jsxBlock = content.match(/return\s*\([\s\S]*?\);?/);
+      if (jsxBlock) {
+        const m = /\b(?:Date\.now\(\)|Math\.random\(\)|localStorage\.\w+)/.exec(jsxBlock[0]);
+        if (m) {
+          hits.push({
+            line: lineAt(content, (jsxBlock.index ?? 0) + m.index),
+            message: `Non-deterministic/browser-only expression (${m[0]}) inside render risks Next.js hydration mismatch.`,
+          });
+        }
+      }
+      return hits;
+    },
+  },
+  {
+    id: "NEXT-05-INTERNAL-ANCHOR",
+    severity: "polish",
+    stacks: ["nextjs"],
+    exts: [".jsx", ".tsx"],
+    regex: /<a\b[^>]*\bhref\s*=\s*["']\/(?!\/|api\/|#)[^"']*["']/i,
+    message: "Raw <a href='/...'> used for internal Next.js navigation; prefer <Link> from next/link.",
   },
   {
     id: "VUE-05-V-HTML",
@@ -114,7 +186,7 @@ const STATIC_RULES = [
   {
     id: "CORE-07-HTML-VIEWPORT",
     severity: "major",
-    stacks: ["vanilla-web"],
+    stacks: ["all"],
     exts: [".html", ".htm"],
     multilineCheck(content, relPath) {
       if (!/<html\b/i.test(content)) return [];
@@ -132,12 +204,11 @@ const STATIC_RULES = [
 
 export function runStaticScan(projectDir, stacks) {
   const findings = [];
-  const files = walkProjectFiles(projectDir, { maxFiles: 500, extensions: CODE_EXTENSIONS });
+  const files = walkProjectFiles(projectDir, { maxFiles: 600, extensions: CODE_EXTENSIONS });
   const stackSet = new Set([...stacks, "all"]);
 
   for (const relPath of files) {
     if (isSensitiveFile(relPath)) continue;
-    // Skip eval fixtures / test files from default static scan noise only if explicitly under evals/
     const absPath = path.join(projectDir, relPath);
     let content;
     try {
@@ -146,10 +217,13 @@ export function runStaticScan(projectDir, stacks) {
       continue;
     }
     const ext = path.extname(relPath).toLowerCase();
+    const lines = content.split(/\r?\n/);
 
-    // 1) Hardcoded secrets check
+    // 1) Hardcoded secrets check (skip pure single-line comments that aren't key blocks)
     const secrets = detectSecretsInText(content);
     for (const s of secrets) {
+      const lineText = lines[s.line - 1] ?? "";
+      if (/^\s*\/\//.test(lineText) && s.kind !== "private-key-block") continue;
       findings.push({
         ruleId: "CORE-05-SECRET-LEAK",
         severity: "blocker",
@@ -158,8 +232,6 @@ export function runStaticScan(projectDir, stacks) {
         message: `Possible hardcoded secret detected (${s.kind}). Move to environment variable and rotate.`,
       });
     }
-
-    const lines = content.split(/\r?\n/);
 
     // 2) Stack-aware static rules
     for (const rule of STATIC_RULES) {
@@ -199,12 +271,26 @@ export function runStaticScan(projectDir, stacks) {
   return findings;
 }
 
+/**
+ * Shrinks verbose test/lint output down to a compact summary + first failure excerpts
+ * to avoid dumping 10k chars of repeated stack traces into LLM prompts.
+ */
+export function shrinkLogOutput(raw, maxChars = 1200) {
+  const text = redactSecrets(String(raw ?? "").trim());
+  if (text.length <= maxChars) return text;
+  const lines = text.split(/\r?\n/);
+  const kept = lines.filter((l) => /(error|fail|✖|✗|exception|assert|expected|received|warning|summary|tests?\s+\d)/i.test(l));
+  const summary = kept.length > 0 ? kept.slice(-25).join("\n") : lines.slice(-20).join("\n");
+  return `[filtered log: ${lines.length} lines → summary]\n${summary.slice(-maxChars)}`;
+}
+
 function runPackageScript(projectDir, name, cmd, timeoutMs = 120_000) {
   const res = spawnSync(cmd, {
     cwd: projectDir,
     shell: true,
     encoding: "utf8",
     timeout: timeoutMs,
+    env: { ...process.env, CI: "true", FORCE_COLOR: "0" },
   });
   const ok = res.status === 0;
   const combined = `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim();
@@ -212,7 +298,7 @@ function runPackageScript(projectDir, name, cmd, timeoutMs = 120_000) {
     name,
     ok,
     exitCode: res.status ?? -1,
-    excerpt: redactSecrets(combined.slice(-1500)),
+    excerpt: ok ? "" : shrinkLogOutput(combined, 1200),
   };
 }
 
@@ -224,36 +310,52 @@ function runProjectScripts(projectDir, stackInfo, { skipScripts = false } = {}) 
 
   for (const name of candidates) {
     if (!scripts[name]) continue;
-    // Avoid interactive watch mode tests
-    const extraArgs = name === "test" ? " -- --watchAll=false --run" : "";
-    const cmd = name === "test" && /vitest/i.test(scripts[name])
-      ? `npm run ${name} -- --run`
-      : `npm run ${name}${extraArgs.includes("watchAll") && /jest/i.test(scripts[name]) ? " -- --watchAll=false" : ""}`;
+    let cmd = `npm run ${name}`;
+    if (name === "test") {
+      if (/vitest/i.test(scripts[name])) cmd += " -- --run";
+      else if (/jest|react-scripts/i.test(scripts[name])) cmd += " -- --watchAll=false";
+    }
     checks.push(runPackageScript(projectDir, `npm run ${name}`, cmd));
+  }
+
+  // Fallback: run tsc --noEmit if TypeScript exists without a typecheck script
+  if (!scripts.typecheck && stackInfo.hasTypeScript && fs.existsSync(path.join(projectDir, "node_modules", ".bin", "tsc"))) {
+    checks.push(runPackageScript(projectDir, "npx tsc --noEmit", "npx tsc --noEmit"));
   }
   return checks;
 }
 
 async function runBrowserAudit(url, screenshotDir) {
-  if (!url) return { ran: false, note: "No --url provided", issues: [] };
+  if (!url) return { ran: false, note: "No --url provided", issues: [], metrics: {} };
   let playwright;
   try {
     playwright = await import("playwright");
   } catch {
     return {
       ran: false,
-      note: "Playwright not installed. Install `playwright` for live browser, screenshot, overflow, and console checks.",
+      note: "Playwright not installed. Install `playwright` for live browser, WCAG 2.2, CWV, screenshot, and console checks.",
       issues: [],
+      metrics: {},
     };
+  }
+
+  let axeSource = null;
+  try {
+    const axePkg = await import("axe-core");
+    axeSource = axePkg.default?.source ?? axePkg.source ?? null;
+  } catch {
+    axeSource = null;
   }
 
   const viewports = [
     { name: "desktop", width: 1440, height: 900 },
     { name: "tablet", width: 768, height: 1024 },
     { name: "mobile", width: 390, height: 844 },
+    { name: "reflow320", width: 320, height: 568 }, // WCAG 2.2 SC 1.4.10
   ];
   const issues = [];
   const screenshots = [];
+  const metrics = {};
   const browser = await playwright.chromium.launch({ headless: true });
 
   try {
@@ -283,45 +385,89 @@ async function runBrowserAudit(url, screenshotDir) {
 
       await page.goto(url, { waitUntil: "networkidle", timeout: 30_000 });
 
-      const metrics = await page.evaluate(() => {
+      const vpMetrics = await page.evaluate(() => {
         const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
         const brokenImages = Array.from(document.querySelectorAll("img"))
           .filter((img) => !img.complete || img.naturalWidth === 0)
           .map((img) => img.getAttribute("src") || "(empty src)");
         const title = document.title?.trim() || "";
         const hasViewport = Boolean(document.querySelector('meta[name="viewport"]'));
-        return { overflow, brokenImages, title, hasViewport };
+        // WCAG 2.2 SC 2.5.8: minimum 24x24 CSS px target size check on visible controls
+        const smallTargets = Array.from(document.querySelectorAll("a, button, input, select, textarea, [role='button']"))
+          .filter((el) => {
+            const rect = el.getBoundingClientRect();
+            const style = getComputedStyle(el);
+            if (rect.width === 0 || rect.height === 0 || style.display === "none" || style.visibility === "hidden") return false;
+            return rect.width < 24 || rect.height < 24;
+          }).length;
+        // Rough CLS/LCP from PerformanceObserver entries if available
+        let cls = 0;
+        try {
+          for (const e of performance.getEntriesByType("layout-shift")) {
+            if (!e.hadRecentInput) cls += e.value;
+          }
+        } catch {
+          // ignore
+        }
+        let lcp = null;
+        try {
+          const lcpEntries = performance.getEntriesByType("largest-contentful-paint");
+          if (lcpEntries.length) lcp = Math.round(lcpEntries[lcpEntries.length - 1].startTime);
+        } catch {
+          // ignore
+        }
+        return { overflow, brokenImages, title, hasViewport, smallTargets, cls: Number(cls.toFixed(3)), lcpMs: lcp };
       });
 
-      if (metrics.overflow) {
+      metrics[vp.name] = vpMetrics;
+
+      if (vpMetrics.overflow) {
         issues.push({
           severity: "major",
           viewport: vp.name,
-          kind: "overflow",
+          kind: vp.name === "reflow320" ? "wcag-1.4.10-reflow" : "overflow",
           message: `Horizontal overflow detected at ${vp.width}px width.`,
         });
       }
-      for (const src of metrics.brokenImages) {
+      if (vp.name === "mobile" && vpMetrics.smallTargets > 0) {
         issues.push({
           severity: "major",
           viewport: vp.name,
-          kind: "broken-image",
-          message: `Broken image: ${src}`,
+          kind: "wcag-2.5.8-target-size",
+          message: `${vpMetrics.smallTargets} interactive control(s) smaller than 24×24 CSS px.`,
         });
       }
-      if (!metrics.title && vp.name === "desktop") {
+      if (vp.name === "desktop" && vpMetrics.cls > 0.1) {
+        issues.push({ severity: "major", viewport: vp.name, kind: "cwv-cls", message: `CLS ${vpMetrics.cls} exceeds 0.1 threshold.` });
+      }
+      if (vp.name === "desktop" && vpMetrics.lcpMs !== null && vpMetrics.lcpMs > 2500) {
+        issues.push({ severity: "major", viewport: vp.name, kind: "cwv-lcp", message: `LCP ${vpMetrics.lcpMs}ms exceeds 2500ms threshold.` });
+      }
+      for (const src of vpMetrics.brokenImages) {
+        issues.push({ severity: "major", viewport: vp.name, kind: "broken-image", message: `Broken image: ${src}` });
+      }
+      if (!vpMetrics.title && vp.name === "desktop") {
         issues.push({ severity: "polish", viewport: vp.name, kind: "seo", message: "Missing document <title>." });
       }
-      if (!metrics.hasViewport && vp.name === "mobile") {
-        issues.push({
-          severity: "major",
-          viewport: vp.name,
-          kind: "viewport-meta",
-          message: "Missing <meta name='viewport'> tag.",
-        });
+      if (!vpMetrics.hasViewport && vp.name === "mobile") {
+        issues.push({ severity: "major", viewport: vp.name, kind: "viewport-meta", message: "Missing <meta name='viewport'> tag." });
       }
 
-      if (screenshotDir) {
+      // Optional axe-core integration on desktop
+      if (vp.name === "desktop" && axeSource) {
+        await page.addScriptTag({ content: axeSource });
+        const axeRes = await page.evaluate(async () => window.axe.run());
+        for (const v of (axeRes.violations ?? []).slice(0, 10)) {
+          issues.push({
+            severity: v.impact === "critical" || v.impact === "serious" ? "major" : "polish",
+            viewport: vp.name,
+            kind: `axe-${v.id}`,
+            message: `axe (${v.impact}): ${v.help} (${v.nodes?.length ?? 0} nodes)`,
+          });
+        }
+      }
+
+      if (screenshotDir && vp.name !== "reflow320") {
         const shotPath = path.join(screenshotDir, `${vp.name}.png`);
         await page.screenshot({ path: shotPath, fullPage: true });
         screenshots.push(shotPath);
@@ -339,6 +485,8 @@ async function runBrowserAudit(url, screenshotDir) {
     viewports: viewports.map((v) => `${v.name}(${v.width}x${v.height})`),
     screenshots,
     issues,
+    metrics,
+    axeRan: Boolean(axeSource),
   };
 }
 
@@ -376,7 +524,6 @@ export async function runAudit({ dir, url = "", skipScripts = false, screenshotD
   };
 }
 
-// Standalone CLI execution
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const args = process.argv.slice(2);
   const getFlag = (name, fallback = "") => {
