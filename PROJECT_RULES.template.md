@@ -1,12 +1,12 @@
 # Project Rules Template
 
 Copy this file into any client/project root as `PROJECT_RULES.md`.
-Only override what is unique to **this** project — universal frontend quality rules live in `frontend-qa-kit/core/` and `frontend-qa-kit/stacks/`.
+Only override what is unique to **this** project — universal engineering rules live in `core/` and `stacks/`, and anti-AI-slop rules live in `stacks/design-anti-slop.md`.
 
 ## Project Summary
 - **Client / App Name:** Example App
 - **Type:** Landing page | Web app | Full-stack MERN | Dashboard | E-commerce
-- **Primary Goal:** Briefly describe what must work before delivery.
+- **Primary Goal:** Briefly describe what must work and look professional before delivery.
 
 ## Target Pages & Critical Flows
 - `/` — Landing page, hero CTA, mobile navigation
@@ -18,7 +18,7 @@ Only override what is unique to **this** project — universal frontend quality 
 - **Shared Helpers to Reuse:** e.g., `src/lib/api.ts`, `src/lib/format.ts`, `src/components/ui/`
 - **Styling:** e.g., Tailwind v4 | CSS Modules | Plain CSS
 
-## Boundaries (Strict)
+## Boundaries & Design Locks (Strict)
 ```json
 {
   "doNotTouch": [
@@ -28,11 +28,15 @@ Only override what is unique to **this** project — universal frontend quality 
   ],
   "maxDiffLines": 300,
   "maxFilesChanged": 8,
-  "allowNewDependencies": false
+  "allowNewDependencies": false,
+  "brandLock": [],
+  "designExceptions": [],
+  "targetRoutes": ["/"],
+  "preferredStyle": "",
+  "maxTokens": 150000
 }
 ```
 
-## Notes for the QA Team
-- Do NOT redesign visual aesthetics, brand colors, or copy unless fixing a broken layout/contrast bug.
-- Skip unit test generation if this is a static marketing page (still verify build, console, links, mobile overflow, and accessibility).
-- List any known intentional exceptions below so Agent 3 filters them out.
+## Notes for Team A (QA) & Team B (Design)
+- Do NOT redesign locked brand colors/fonts listed in `brandLock` or `DESIGN.md`.
+- List any intentional exceptions below so Agent A3 / Agent B3 filter them out.

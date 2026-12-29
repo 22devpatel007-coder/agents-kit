@@ -1,0 +1,4 @@
+{
+  "name": "vue-clean-fixture",
+  "dependencies": { "vue": "3.5.0" }
+}

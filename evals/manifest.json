@@ -22,6 +22,13 @@
       "mustDetectRuleIds": ["REACT-05-DANGEROUS-HTML", "CORE-04-IMG-ALT"]
     },
     {
+      "name": "nextjs-clean",
+      "dir": "evals/fixtures/nextjs-clean",
+      "expectedStacks": ["nextjs", "react-mern"],
+      "expectPass": true,
+      "mustDetectRuleIds": []
+    },
+    {
       "name": "vue-buggy",
       "dir": "evals/fixtures/vue-buggy",
       "expectedStacks": ["vue"],
@@ -29,11 +36,25 @@
       "mustDetectRuleIds": ["VUE-05-V-HTML", "VUE-04-VIF-VFOR"]
     },
     {
+      "name": "vue-clean",
+      "dir": "evals/fixtures/vue-clean",
+      "expectedStacks": ["vue"],
+      "expectPass": true,
+      "mustDetectRuleIds": []
+    },
+    {
       "name": "tailwind-buggy",
       "dir": "evals/fixtures/tailwind-buggy",
       "expectedStacks": ["tailwind", "react-mern"],
       "expectPass": false,
       "mustDetectRuleIds": ["TW-01-DYNAMIC-CLASS"]
+    },
+    {
+      "name": "tailwind-clean",
+      "dir": "evals/fixtures/tailwind-clean",
+      "expectedStacks": ["tailwind", "react-mern"],
+      "expectPass": true,
+      "mustDetectRuleIds": []
     },
     {
       "name": "vanilla-buggy",
@@ -46,6 +67,30 @@
       "name": "vanilla-clean",
       "dir": "evals/fixtures/vanilla-clean",
       "expectedStacks": ["vanilla-web"],
+      "expectPass": true,
+      "mustDetectRuleIds": []
+    }
+  ],
+  "designFixtures": [
+    {
+      "name": "design-slop-buggy",
+      "dir": "evals/fixtures/design-slop-buggy",
+      "expectPass": false,
+      "mustDetectRuleIds": [
+        "SLOP-COLOR-01",
+        "SLOP-COLOR-02",
+        "SLOP-VISUAL-01",
+        "SLOP-VISUAL-02",
+        "SLOP-TYPE-01",
+        "SLOP-TYPE-02",
+        "SLOP-COPY-01",
+        "SLOP-COPY-02",
+        "SLOP-A11Y-01"
+      ]
+    },
+    {
+      "name": "design-clean",
+      "dir": "evals/fixtures/design-clean",
       "expectPass": true,
       "mustDetectRuleIds": []
     }

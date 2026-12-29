@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { runAudit } from "./audit.mjs";
+import { runDesignAudit } from "./design-audit.mjs";
 
 const KIT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -28,13 +29,13 @@ export async function runEvals({ kitDir = KIT_DIR } = {}) {
     caughtTotal += fx.mustDetectRuleIds.length - missingRules.length;
     stackMismatches += missingStacks.length;
 
-    const cleanFailed = fx.expectPass && !audit.passed;
-    if (cleanFailed) {
+    if (fx.expectPass && !audit.passed) {
       falsePositives += audit.score.blockerCount + audit.score.majorCount;
     }
 
     const ok = missingRules.length === 0 && missingStacks.length === 0 && audit.passed === fx.expectPass;
     details.push({
+      suite: "qa",
       name: fx.name,
       ok,
       stacks: audit.stacks,
@@ -46,6 +47,34 @@ export async function runEvals({ kitDir = KIT_DIR } = {}) {
     });
   }
 
+  for (const fx of manifest.designFixtures ?? []) {
+    const absDir = path.join(kitDir, fx.dir);
+    const dAudit = await runDesignAudit({ dir: absDir });
+    const foundRuleIds = new Set(dAudit.findings.map((f) => f.ruleId));
+    const missingRules = fx.mustDetectRuleIds.filter((id) => !foundRuleIds.has(id));
+
+    expectedTotal += fx.mustDetectRuleIds.length;
+    caughtTotal += fx.mustDetectRuleIds.length - missingRules.length;
+
+    if (fx.expectPass && !dAudit.passed) {
+      falsePositives += dAudit.findings.length;
+    }
+
+    const ok = missingRules.length === 0 && dAudit.passed === fx.expectPass;
+    details.push({
+      suite: "design",
+      name: fx.name,
+      ok,
+      stacks: ["design"],
+      missingStacks: [],
+      missingRules,
+      foundRuleIds: Array.from(foundRuleIds),
+      expectPass: fx.expectPass,
+      actualPass: dAudit.passed,
+      slopScore: dAudit.slopScore,
+    });
+  }
+
   const recall = expectedTotal === 0 ? 1 : caughtTotal / expectedTotal;
   const allOk = details.every((d) => d.ok);
 
@@ -54,13 +83,14 @@ export async function runEvals({ kitDir = KIT_DIR } = {}) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const res = await runEvals();
-  console.log(`\nFrontend QA Eval Bench — ${res.ok ? "ALL PASS" : "FAIL"}`);
+  console.log(`\nFrontend QA & Design Eval Bench v2 — ${res.ok ? "ALL PASS" : "FAIL"}`);
   console.log(
     `Recall: ${(res.recall * 100).toFixed(1)}% (${res.caughtTotal}/${res.expectedTotal}) | False positives on clean fixtures: ${res.falsePositives} | Stack misses: ${res.stackMismatches}\n`
   );
   for (const d of res.details) {
     const tag = d.ok ? "PASS" : "FAIL";
-    console.log(`  [${tag}] ${d.name} (stacks: ${d.stacks.join(", ")})`);
+    const extra = d.suite === "design" ? `slopScore=${d.slopScore}` : `stacks: ${d.stacks.join(", ")}`;
+    console.log(`  [${tag}] (${d.suite}) ${d.name} (${extra})`);
     if (d.missingStacks.length) console.log(`         missing stacks: ${d.missingStacks.join(", ")}`);
     if (d.missingRules.length) console.log(`         missing rules:  ${d.missingRules.join(", ")}`);
     if (d.expectPass !== d.actualPass) {

@@ -53,11 +53,13 @@ test("orchestrator completes full PASS flow with isolated branch, schema retry, 
     "index.html": BUGGY_HTML,
     "app.js": 'const out = document.getElementById("out"); if (out) out.textContent = "ok";\n',
   });
+  const memDir = fs.mkdtempSync(path.join(os.tmpdir(), "fqa-mem-"));
   let hunterTries = 0;
 
   try {
     const res = await runQaTeam({
       dir,
+      memoryKitDir: memDir,
       cli: "mock",
       skipScripts: true,
       maxLoops: 2,
@@ -138,6 +140,7 @@ test("orchestrator completes full PASS flow with isolated branch, schema retry, 
     assert.ok(fs.existsSync(res.reportPath));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(memDir, { recursive: true, force: true });
   }
 });
 
