@@ -16,7 +16,13 @@ import {
   rollbackTo,
 } from "../lib/git-safety.mjs";
 import { getMemoryPaths, recordLesson, snapshotMemories } from "../lib/memory-store.mjs";
-import { buildTeamComparison, writeDesignReport, writeOwnerDecisionDocs } from "../lib/scoreboard.mjs";
+import {
+  buildManualCommands,
+  buildTeamComparison,
+  formatManualCommandsText,
+  writeDesignReport,
+  writeOwnerDecisionDocs,
+} from "../lib/scoreboard.mjs";
 import { createTokenLedger, extractUsageFromOutput } from "../lib/token-tracker.mjs";
 import { createTracer, writeQaReport } from "../lib/tracer.mjs";
 import { getJsonSchemaForRole } from "../schemas/json-schemas.mjs";
@@ -944,12 +950,20 @@ export async function runQaTeam(options = {}) {
   const { globalPath, projectPath } = getMemoryPaths({ kitDir: memoryKitDir, projectDir, memoryDir });
   const seedLessons = memorySnapshot.lessons.filter((l) => l.scope === "seed");
   const allCandidates = [...(teamARes.candidateLessons ?? []), ...(teamBRes?.candidateLessons ?? [])];
+  const savedCandidates = [];
   for (const c of allCandidates) {
     const dest = c.scope === "global" ? globalPath : projectPath;
     if (dest) {
-      recordLesson(dest, { ...c, evidence: `.qa-runs/${runId}/trace.json` }, { scope: c.scope, seedLessons });
+      const saved = recordLesson(dest, { ...c, evidence: `.qa-runs/${runId}/trace.json` }, { scope: c.scope, seedLessons });
+      if (saved?.lesson && (saved.added || (saved.updated && saved.lesson.status === "candidate"))) {
+        savedCandidates.push(saved.lesson);
+      }
     }
   }
+
+  const promotableLessons = memorySnapshot.lessons.filter(
+    (l) => l.scope === "global" && l.status === "verified" && !l.promoted && (l.helpfulCount || 0) >= 3
+  );
 
   // 7) Token Ledger, Team Ranking & Reports
   const ledgerSnapshot = ledger.snapshot();
@@ -961,6 +975,16 @@ export async function runQaTeam(options = {}) {
     ledgerSnapshot,
   });
   tracer.writeFile("comparison.json", comparison);
+
+  const manualCommands = buildManualCommands({
+    runId,
+    projectDir,
+    savedCandidates,
+    promotableLessons,
+    teamATokens: ledgerSnapshot.byTeam.A.totalTokens,
+    teamBTokens: ledgerSnapshot.byTeam.B.totalTokens,
+    hasTeamB: Boolean(teamBRes),
+  });
 
   const finalVerdict = bothStuck
     ? "ESCALATE_OWNER"
@@ -981,11 +1005,20 @@ export async function runQaTeam(options = {}) {
     approvedTickets: teamARes.approvedTickets,
     droppedTickets: teamARes.droppedTickets,
     notes: teamARes.notes,
+    manualCommands,
   });
 
   const designReportPath = teamBRes ? writeDesignReport(tracer, { designAudit, teamB: teamBRes }) : null;
   const ownerDocs = enableTeamB || escalations.length > 0
-    ? writeOwnerDecisionDocs(tracer, { runId, comparison, escalations, bothStuck, teamA: { ...teamARes, tokens: ledgerSnapshot.byTeam.A }, teamB: teamBRes ? { ...teamBRes, tokens: ledgerSnapshot.byTeam.B } : null })
+    ? writeOwnerDecisionDocs(tracer, {
+        runId,
+        comparison,
+        escalations,
+        bothStuck,
+        teamA: { ...teamARes, tokens: ledgerSnapshot.byTeam.A },
+        teamB: teamBRes ? { ...teamBRes, tokens: ledgerSnapshot.byTeam.B } : null,
+        manualCommands,
+      })
     : null;
 
   tracer.record("done", { verdict: finalVerdict, totalTokens: ledgerSnapshot.totals.totalTokens, bothStuck });
@@ -1008,6 +1041,8 @@ export async function runQaTeam(options = {}) {
     bothStuck,
     tokens: ledgerSnapshot,
     comparison,
+    manualCommands,
+    savedCandidates,
     notes: teamARes.notes,
     runDir: tracer.runDir,
     reportPath,
@@ -1124,6 +1159,9 @@ Options:
       for (const t of result.comparison.teams) {
         console.log(`  ${t.tokenRank ? `#${t.tokenRank}` : "DQ"} ${t.name} — ${t.totalTokens} tokens (${t.verdict}, ${t.verifiedFindings} verified)`);
       }
+    }
+    if (result.manualCommands?.length) {
+      console.log(formatManualCommandsText(result.manualCommands));
     }
     process.exit(result.verdict === "PASS" || result.verdict === "PROMPT_READY" ? 0 : 1);
   } catch (err) {

@@ -146,6 +146,12 @@ test("parallel Team A + Team B run in isolated worktree, rank fewest tokens #1, 
     assert.ok(fs.existsSync(res.designReportPath));
     assert.ok(fs.existsSync(res.ownerDecisionPath));
     assert.ok(fs.existsSync(res.ownerDashboardPath));
+    // Verify copy-paste manual commands include exact candidate IDs + rank token counts
+    assert.ok(res.savedCandidates.length >= 1);
+    assert.ok(res.manualCommands.some((m) => m.cmd.includes(`frontend-qa learn approve ${res.savedCandidates[0].id}`)));
+    assert.ok(res.manualCommands.some((m) => m.cmd.includes("--a-tokens 2930 --b-tokens 1390")));
+    assert.match(fs.readFileSync(res.reportPath, "utf8"), /Manual Next Steps \(Copy & Paste\)/);
+    assert.match(fs.readFileSync(res.ownerDecisionPath, "utf8"), /Manual Next Steps \(Copy & Paste\)/);
     // Owner's main working tree was NOT mutated (Team A edited isolated worktree!)
     const mainHtml = fs.readFileSync(path.join(dir, "index.html"), "utf8");
     assert.equal(mainHtml.includes("noopener"), false);
