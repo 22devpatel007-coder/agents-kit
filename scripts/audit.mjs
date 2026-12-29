@@ -118,18 +118,57 @@ const STATIC_RULES = [
     stacks: ["nextjs"],
     exts: [".jsx", ".tsx", ".js", ".ts"],
     multilineCheck(content) {
-      if (/useEffect\s*\(/.test(content) && !/return\s*\([\s\S]*?(?:Date\.now|Math\.random|localStorage\.)/.test(content)) {
-        return [];
-      }
       const hits = [];
-      const jsxBlock = content.match(/return\s*\([\s\S]*?\);?/);
-      if (jsxBlock) {
-        const m = /\b(?:Date\.now\(\)|Math\.random\(\)|localStorage\.\w+)/.exec(jsxBlock[0]);
-        if (m) {
+      const retRegex = /\breturn\s*\(/g;
+      let rm;
+      while ((rm = retRegex.exec(content)) !== null) {
+        const openIdx = content.indexOf("(", rm.index);
+        if (openIdx === -1) continue;
+        // Balanced-paren scan so nested expressions/handlers don't truncate the JSX return block
+        let depth = 0;
+        let inQuote = null;
+        let escaped = false;
+        let closeIdx = -1;
+        for (let i = openIdx; i < content.length; i++) {
+          const ch = content[i];
+          if (escaped) {
+            escaped = false;
+            continue;
+          }
+          if (ch === "\\" && inQuote) {
+            escaped = true;
+            continue;
+          }
+          if (inQuote) {
+            if (ch === inQuote) inQuote = null;
+            continue;
+          }
+          if (ch === '"' || ch === "'" || ch === "`") {
+            inQuote = ch;
+            continue;
+          }
+          if (ch === "(") depth++;
+          else if (ch === ")") {
+            depth--;
+            if (depth === 0) {
+              closeIdx = i;
+              break;
+            }
+          }
+        }
+        if (closeIdx === -1) continue;
+        const block = content.slice(openIdx, closeIdx + 1);
+        const exprRegex = /\b(?:Date\.now\(\)|Math\.random\(\)|localStorage\.\w+)/g;
+        let m;
+        while ((m = exprRegex.exec(block)) !== null) {
+          // Ignore calls that sit directly inside an inline arrow event handler (e.g. onClick={() => localStorage.setItem(...)})
+          const before = block.slice(Math.max(0, m.index - 80), m.index);
+          if (/on[A-Z]\w*\s*=\s*\{[^}]*=>[^}]*$/.test(before)) continue;
           hits.push({
-            line: lineAt(content, (jsxBlock.index ?? 0) + m.index),
+            line: lineAt(content, openIdx + m.index),
             message: `Non-deterministic/browser-only expression (${m[0]}) inside render risks Next.js hydration mismatch.`,
           });
+          break;
         }
       }
       return hits;
@@ -164,8 +203,8 @@ const STATIC_RULES = [
     severity: "blocker",
     stacks: ["vanilla-web", "all"],
     exts: [".js", ".mjs", ".ts", ".html"],
-    regex: /\.innerHTML\s*=\s*`[^`]*\$\{/,
-    message: "Template string interpolated directly into innerHTML (XSS risk). Use textContent or sanitize.",
+    regex: /\.(?:inner|outer)HTML\s*=\s*(?:`[^`]*\$\{|["'][^"']*["']\s*\+|[a-zA-Z_$][\w$.[\]()]*\s*(?:;|$|\+))|\.insertAdjacentHTML\s*\([^,]+,\s*(?:`[^`]*\$\{|["'][^"']*["']\s*\+|[a-zA-Z_$][\w$.[\]()]*)/,
+    message: "Dynamic HTML injected via innerHTML/outerHTML/insertAdjacentHTML (XSS risk). Use textContent or sanitize.",
   },
   {
     id: "TW-01-DYNAMIC-CLASS",

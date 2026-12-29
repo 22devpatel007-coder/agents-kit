@@ -250,12 +250,19 @@ export async function runAdapterWithMeta({
       }
       const promptFile = path.join(tmpDir, `${role}-attempt-${attempt}.md`);
       fs.writeFileSync(promptFile, prompt, "utf8");
+      const quoteShell = (value) => {
+        const str = String(value ?? "");
+        if (process.platform === "win32") {
+          return `"${str.replace(/"/g, '\\"')}"`;
+        }
+        return `'${str.replace(/'/g, `'\\''`)}'`;
+      };
       const command = customCmd
-        .replaceAll("{{promptFile}}", JSON.stringify(promptFile))
-        .replaceAll("{{schemaFile}}", schemaFile ? JSON.stringify(schemaFile) : '""')
-        .replaceAll("{{mode}}", mode)
-        .replaceAll("{{role}}", role)
-        .replaceAll("{{model}}", model || "");
+        .replaceAll("{{promptFile}}", quoteShell(promptFile))
+        .replaceAll("{{schemaFile}}", schemaFile ? quoteShell(schemaFile) : quoteShell(""))
+        .replaceAll("{{mode}}", quoteShell(mode))
+        .replaceAll("{{role}}", quoteShell(role))
+        .replaceAll("{{model}}", quoteShell(model || ""));
       const res = await runProcess(command, [], { cwd, timeoutMs, useShell: true });
       return { raw: res.stdout, stderr: res.stderr, softDenied: SOFT_DENY_REGEX.test(res.stderr) };
     }
