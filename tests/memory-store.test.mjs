@@ -97,3 +97,48 @@ test("ACE memory store isolates teams, redacts secrets, deduplicates, and carrie
     fs.rmSync(projectDir, { recursive: true, force: true });
   }
 });
+
+test("seed-playbook.json is valid, secret-free, balanced A/B, and reused instead of duplicated", () => {
+  const kitRoot = path.resolve(".");
+  const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), "fqa-seed-proj-"));
+  const memDir = fs.mkdtempSync(path.join(os.tmpdir(), "fqa-seed-mem-"));
+  try {
+    const snap = snapshotMemories({ kitDir: kitRoot, projectDir, memoryDir: memDir });
+    const seed = snap.lessons.filter((l) => l.scope === "seed");
+    assert.equal(seed.length, 36);
+    assert.equal(seed.filter((l) => l.team === "A").length, 18);
+    assert.equal(seed.filter((l) => l.team === "B").length, 18);
+    for (const s of seed) {
+      assert.equal(s.status, "verified");
+      assert.ok(s.source && s.source.length > 2, `${s.id} missing source`);
+      assert.ok(s.lesson && s.lesson.length > 20, `${s.id} lesson too short`);
+    }
+
+    // Attempt to add a near-duplicate of SEED-A03 -> must REUSE seed instead of adding!
+    const { globalPath } = getMemoryPaths({ kitDir: kitRoot, projectDir, memoryDir: memDir });
+    const dup = recordLesson(
+      globalPath,
+      {
+        team: "A",
+        stack: "react-mern",
+        role: "fixer",
+        type: "fix_recipe",
+        ruleId: "REACT-01",
+        trigger: "fetch inside useEffect race condition",
+        lesson: "Check res.ok before json and pass AbortController signal with cleanup in useEffect.",
+      },
+      { scope: "global", seedLessons: seed }
+    );
+    assert.equal(dup.added, false);
+    assert.equal(dup.reusedExisting, true);
+    assert.match(dup.matchReason, /^seed:/);
+
+    // Retrieve for Team B never leaks Team A seed lessons
+    const bLessons = retrieveLessons(snap, { team: "B", role: "b1", stacks: ["react-mern"], limit: 8 });
+    assert.ok(bLessons.length > 0);
+    assert.ok(bLessons.every((l) => l.team === "B" || l.team === "both"));
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(memDir, { recursive: true, force: true });
+  }
+});

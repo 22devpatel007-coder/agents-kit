@@ -66,17 +66,26 @@ node bin/qa-team.mjs --dir /path/to/project --cli gemini --team-a-only
 node bin/qa-team.mjs --dir /path/to/project --cli prompt
 ```
 
-### 3. Self-Learning CLI (ACE Playbook Deltas)
-Every run writes strictly-scoped `candidate` lessons (never silently overwriting core rules or mixing Team A/B knowledge):
+### 3. Global install (`npm link`) + 3-Tier Self-Learning (ACE Playbook Deltas)
+Run `npm link` once inside `agents-kit` to use `frontend-qa` from **any** project folder:
+- **Seed baseline** (`agents-kit/memory/seed-playbook.json`): **36 verified, real-world lessons** (18 Team A + 18 Team B) from official React/Next/Vue/OWASP/MDN/web.dev/WCAG 2.2 docs, StackOverflow, Reddit, Indie Hackers, X/Design Engineering, Impeccable, and HCI/UX laws.
+- **Personal brain** (`~/.frontend-qa/`, override via `QA_MEMORY_DIR` or `--memory-dir`): survives `git pull`/reinstalls and never leaks into your public repo.
+- **Project brain** (`<project>/.qa-memory/project-lessons.json`): isolated per client.
+- **Reuse-first dedup:** Exact + semantic Jaccard similarity reuses and reinforces existing lessons (including seed rules) instead of creating duplicate bloat.
+
 ```bash
-npm run learn -- stats
-npm run learn -- list --status candidate
-npm run learn -- approve MEM-XXXXXXXX
-npm run learn -- reject MEM-XXXXXXXX
-npm run learn -- pref "Use crisp 1px borders and solid dark headings; avoid purple gradients"
-npm run learn -- rank --run <run-id> --winner B --a-tokens 2930 --b-tokens 1390 --note "cleaner hierarchy"
-npm run learn -- promote MEM-XXXXXXXX   # eval-gated: reverts automatically if eval/test fails
-npm run learn -- prune --days 60
+npm link
+frontend-qa audit --dir . --url http://localhost:3000
+frontend-qa design-audit --dir . --url http://localhost:3000
+frontend-qa learn stats
+frontend-qa learn list --status candidate
+frontend-qa learn approve MEM-XXXXXXXX
+frontend-qa learn reject MEM-XXXXXXXX
+frontend-qa learn pref "Use crisp 1px borders and solid dark headings; avoid purple gradients"
+frontend-qa learn rank --run <run-id> --winner B --a-tokens 2930 --b-tokens 1390 --note "cleaner hierarchy"
+frontend-qa learn promote MEM-XXXXXXXX   # eval-gated: reverts automatically if eval/test fails
+frontend-qa learn sync                   # syncs ~/.frontend-qa/*.json if initialized as a PRIVATE git repo
+frontend-qa learn prune --days 60
 ```
 
 ### 4. Per-client overrides

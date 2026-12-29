@@ -16,7 +16,13 @@ import {
   rollbackTo,
 } from "../lib/git-safety.mjs";
 import { getMemoryPaths, recordLesson, snapshotMemories } from "../lib/memory-store.mjs";
-import { buildTeamComparison, writeDesignReport, writeOwnerDecisionDocs } from "../lib/scoreboard.mjs";
+import {
+  buildManualCommands,
+  buildTeamComparison,
+  formatManualCommandsText,
+  writeDesignReport,
+  writeOwnerDecisionDocs,
+} from "../lib/scoreboard.mjs";
 import { createTokenLedger, extractUsageFromOutput } from "../lib/token-tracker.mjs";
 import { createTracer, writeQaReport } from "../lib/tracer.mjs";
 import { getJsonSchemaForRole } from "../schemas/json-schemas.mjs";
@@ -723,6 +729,7 @@ export async function runQaTeam(options = {}) {
   };
 
   const memoryKitDir = options.memoryKitDir ? path.resolve(options.memoryKitDir) : KIT_DIR;
+  const memoryDir = options.memoryDir || undefined;
   const rules = parseProjectRules(projectDir);
   if (Number.isFinite(options.maxDiffLines)) rules.maxDiffLines = options.maxDiffLines;
   const maxTokens = Number.isFinite(options.maxTokens) ? options.maxTokens : rules.maxTokens;
@@ -730,7 +737,7 @@ export async function runQaTeam(options = {}) {
   const tracer = createTracer(projectDir, { label: auditOnly ? "audit" : cli });
   const runId = path.basename(tracer.runDir);
   const ledger = createTokenLedger({ maxTokens });
-  const memorySnapshot = snapshotMemories({ kitDir: memoryKitDir, projectDir });
+  const memorySnapshot = snapshotMemories({ kitDir: memoryKitDir, projectDir, memoryDir });
 
   tracer.record("start", {
     projectDir,
@@ -939,14 +946,24 @@ export async function runQaTeam(options = {}) {
   }
 
   // 6) ACE Curator: Persist strictly-scoped candidate lessons AFTER run finishes (never mid-run!)
-  const { globalPath, projectPath } = getMemoryPaths({ kitDir: memoryKitDir, projectDir });
+  // Reuses existing seed/personal lessons automatically when similar knowledge already exists.
+  const { globalPath, projectPath } = getMemoryPaths({ kitDir: memoryKitDir, projectDir, memoryDir });
+  const seedLessons = memorySnapshot.lessons.filter((l) => l.scope === "seed");
   const allCandidates = [...(teamARes.candidateLessons ?? []), ...(teamBRes?.candidateLessons ?? [])];
+  const savedCandidates = [];
   for (const c of allCandidates) {
     const dest = c.scope === "global" ? globalPath : projectPath;
     if (dest) {
-      recordLesson(dest, { ...c, evidence: `.qa-runs/${runId}/trace.json` }, { scope: c.scope });
+      const saved = recordLesson(dest, { ...c, evidence: `.qa-runs/${runId}/trace.json` }, { scope: c.scope, seedLessons });
+      if (saved?.lesson && (saved.added || (saved.updated && saved.lesson.status === "candidate"))) {
+        savedCandidates.push(saved.lesson);
+      }
     }
   }
+
+  const promotableLessons = memorySnapshot.lessons.filter(
+    (l) => l.scope === "global" && l.status === "verified" && !l.promoted && (l.helpfulCount || 0) >= 3
+  );
 
   // 7) Token Ledger, Team Ranking & Reports
   const ledgerSnapshot = ledger.snapshot();
@@ -958,6 +975,16 @@ export async function runQaTeam(options = {}) {
     ledgerSnapshot,
   });
   tracer.writeFile("comparison.json", comparison);
+
+  const manualCommands = buildManualCommands({
+    runId,
+    projectDir,
+    savedCandidates,
+    promotableLessons,
+    teamATokens: ledgerSnapshot.byTeam.A.totalTokens,
+    teamBTokens: ledgerSnapshot.byTeam.B.totalTokens,
+    hasTeamB: Boolean(teamBRes),
+  });
 
   const finalVerdict = bothStuck
     ? "ESCALATE_OWNER"
@@ -978,11 +1005,20 @@ export async function runQaTeam(options = {}) {
     approvedTickets: teamARes.approvedTickets,
     droppedTickets: teamARes.droppedTickets,
     notes: teamARes.notes,
+    manualCommands,
   });
 
   const designReportPath = teamBRes ? writeDesignReport(tracer, { designAudit, teamB: teamBRes }) : null;
   const ownerDocs = enableTeamB || escalations.length > 0
-    ? writeOwnerDecisionDocs(tracer, { runId, comparison, escalations, bothStuck, teamA: { ...teamARes, tokens: ledgerSnapshot.byTeam.A }, teamB: teamBRes ? { ...teamBRes, tokens: ledgerSnapshot.byTeam.B } : null })
+    ? writeOwnerDecisionDocs(tracer, {
+        runId,
+        comparison,
+        escalations,
+        bothStuck,
+        teamA: { ...teamARes, tokens: ledgerSnapshot.byTeam.A },
+        teamB: teamBRes ? { ...teamBRes, tokens: ledgerSnapshot.byTeam.B } : null,
+        manualCommands,
+      })
     : null;
 
   tracer.record("done", { verdict: finalVerdict, totalTokens: ledgerSnapshot.totals.totalTokens, bothStuck });
@@ -1005,6 +1041,8 @@ export async function runQaTeam(options = {}) {
     bothStuck,
     tokens: ledgerSnapshot,
     comparison,
+    manualCommands,
+    savedCandidates,
     notes: teamARes.notes,
     runDir: tracer.runDir,
     reportPath,
@@ -1041,6 +1079,7 @@ function parseCliArgs(argv) {
     maxLoops: getFlag("--max-loops") ? Number(getFlag("--max-loops")) : 2,
     maxDiffLines: getFlag("--max-diff-lines") ? Number(getFlag("--max-diff-lines")) : undefined,
     maxTokens: getFlag("--max-tokens") ? Number(getFlag("--max-tokens")) : undefined,
+    memoryDir: getFlag("--memory-dir", ""),
     auditOnly: argv.includes("--audit-only"),
     skipScripts: argv.includes("--skip-scripts"),
     allowDirty: argv.includes("--allow-dirty"),
@@ -1050,13 +1089,35 @@ function parseCliArgs(argv) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const opts = parseCliArgs(process.argv.slice(2));
+  const rawArgv = process.argv.slice(2);
+  const sub = rawArgv[0];
+  if (sub === "learn") {
+    const { runLearnCli } = await import("../scripts/learn.mjs");
+    try {
+      runLearnCli(rawArgv.slice(1));
+      process.exit(0);
+    } catch (err) {
+      console.error(`[learn error] ${err.message}`);
+      process.exit(1);
+    }
+  }
+  if (sub === "audit" || sub === "design-audit") {
+    const targetScript = sub === "audit" ? "audit.mjs" : "design-audit.mjs";
+    const { spawnSync } = await import("node:child_process");
+    const run = spawnSync(process.execPath, [path.join(KIT_DIR, "scripts", targetScript), ...rawArgv.slice(1)], { stdio: "inherit" });
+    process.exit(run.status ?? 1);
+  }
+
+  const opts = parseCliArgs(rawArgv);
   if (opts.help) {
     console.log(`
 frontend-qa v2 — Parallel Team A (QA) + Team B (Anti-AI-Slop) + Super Agent + ACE Self-Learning
 
 Usage:
   frontend-qa --dir . [options]
+  frontend-qa audit --dir . [--url <url>]
+  frontend-qa design-audit --dir . [--url <url>]
+  frontend-qa learn <stats|list|approve|reject|add|pref|rank|promote|sync|prune>
 
 Options:
   --dir <path>            Project folder (default: cwd)
@@ -1065,6 +1126,7 @@ Options:
   --preset <name>         audit | delivery (default: parallel A+B proposal) | full (A+B worktrees)
   --team-a-only           Run Team A (QA) only
   --design-fix            Allow Team B2 to apply edits in its own isolated git worktree
+  --memory-dir <path>     Override personal memory directory (default: QA_MEMORY_DIR or ~/.frontend-qa)
   --hunter/--fixer/--lead Override CLI for Team A agents
   --b1/--b2/--b3/--super  Override CLI for Team B / Super Agent
   --auditor-model <slug>  Model for read/filter/audit roles (cost saving)
@@ -1097,6 +1159,9 @@ Options:
       for (const t of result.comparison.teams) {
         console.log(`  ${t.tokenRank ? `#${t.tokenRank}` : "DQ"} ${t.name} — ${t.totalTokens} tokens (${t.verdict}, ${t.verifiedFindings} verified)`);
       }
+    }
+    if (result.manualCommands?.length) {
+      console.log(formatManualCommandsText(result.manualCommands));
     }
     process.exit(result.verdict === "PASS" || result.verdict === "PROMPT_READY" ? 0 : 1);
   } catch (err) {
