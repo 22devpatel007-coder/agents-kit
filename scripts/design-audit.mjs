@@ -111,7 +111,7 @@ const SLOP_RULES = [
     severity: "polish",
     exts: [".css", ".html", ".htm", ".jsx", ".tsx", ".vue"],
     regex: /font-family\s*:\s*["']?Inter\b|fonts\.googleapis\.com\/css2\?family=Inter\b/i,
-    message: "Default Inter font reflex detected. Pair a deliberate display/body typeface unless locked in DESIGN.md.",
+    message: "Default Inter font reflex detected (flagged unless paired with a distinct display font or locked in DESIGN.md).",
   },
   {
     id: "SLOP-TYPE-03",
@@ -203,6 +203,74 @@ function checkInlineContrastPairs(content, relPath) {
   return hits;
 }
 
+function resolveCssVar(value, vars, depth = 0) {
+  if (!value || depth > 3) return null;
+  const trimmed = value.trim();
+  const varMatch = trimmed.match(/^var\(\s*(--[\w-]+)(?:\s*,\s*([^)]+))?\s*\)$/);
+  if (varMatch) {
+    const target = vars.get(varMatch[1]);
+    if (target) return resolveCssVar(target.value, vars, depth + 1);
+    if (varMatch[2]) return resolveCssVar(varMatch[2], vars, depth + 1);
+    return null;
+  }
+  return trimmed;
+}
+
+/**
+ * Checks declared :root design tokens (e.g., --ink-3 on --bg / --surface) against
+ * W3C WCAG 2.2 AA 4.5:1 minimum contrast statically without needing Playwright.
+ */
+export function checkRootTokenContrast(content, relPath) {
+  const hits = [];
+  const rootRegex = /:root\s*\{([^}]*)\}/gi;
+  const vars = new Map();
+  let rm;
+  while ((rm = rootRegex.exec(content)) !== null) {
+    const block = rm[1];
+    const blockStart = rm.index;
+    const declRegex = /(--[\w-]+)\s*:\s*([^;]+);/g;
+    let dm;
+    while ((dm = declRegex.exec(block)) !== null) {
+      vars.set(dm[1].toLowerCase(), {
+        name: dm[1],
+        value: dm[2].trim(),
+        line: lineAt(content, blockStart + dm.index),
+      });
+    }
+  }
+  if (vars.size === 0) return hits;
+
+  const bgCandidates = Array.from(vars.values()).filter((v) =>
+    /^--(?:bg|background|surface|canvas)(?:[-_]?(?:primary|base|main|0|1))?$/i.test(v.name)
+  );
+  const fgCandidates = Array.from(vars.values()).filter((v) =>
+    /^--(?:ink|text|fg|foreground|muted)(?:[-_]?\w*)?$/i.test(v.name)
+  );
+  if (!bgCandidates.length || !fgCandidates.length) return hits;
+
+  const primaryBg = bgCandidates[0];
+  const bgVal = resolveCssVar(primaryBg.value, vars);
+  const bgColor = parseCssColor(bgVal);
+  if (!bgColor) return hits;
+
+  for (const fg of fgCandidates) {
+    if (/disabled|placeholder|border|line|divider|glow/i.test(fg.name)) continue;
+    const fgVal = resolveCssVar(fg.value, vars);
+    const ratio = contrastRatio(fgVal, bgVal);
+    if (ratio !== null && ratio < 4.5) {
+      hits.push({
+        ruleId: "SLOP-A11Y-01",
+        area: "a11y",
+        severity: ratio < 3 ? "blocker" : "major",
+        file: relPath,
+        line: fg.line,
+        message: `Design token ${fg.name} (${fgVal}) on ${primaryBg.name} (${bgVal}) has ${ratio}:1 contrast, failing WCAG 2.2 AA (4.5:1 minimum).`,
+      });
+    }
+  }
+  return hits;
+}
+
 function checkHtmlMeta(content, relPath) {
   if (!/<html\b/i.test(content)) return [];
   const hits = [];
@@ -229,6 +297,23 @@ function checkHtmlMeta(content, relPath) {
   return hits;
 }
 
+function hasPairedDisplayFont(content) {
+  const familyMatches = content.match(/family=([^&"'>]+)/gi) ?? [];
+  const distinct = new Set();
+  for (const m of familyMatches) {
+    const clean = m.replace(/^family=/i, "").split(":")[0].replace(/\+/g, " ").trim().toLowerCase();
+    if (clean && clean !== "inter") distinct.add(clean);
+  }
+  const cssFamilies = content.match(/font-family\s*:\s*["']?([^"',;]+)/gi) ?? [];
+  for (const m of cssFamilies) {
+    const clean = m.replace(/^font-family\s*:\s*["']?/i, "").trim().toLowerCase();
+    if (clean && !["inter", "system-ui", "sans-serif", "serif", "monospace", "inherit", "var(--font-body)"].includes(clean)) {
+      distinct.add(clean);
+    }
+  }
+  return distinct.size > 0;
+}
+
 export function runStaticDesignScan(projectDir, { hasDesignMd = false } = {}) {
   const files = walkProjectFiles(projectDir, { maxFiles: 400, extensions: DESIGN_EXTENSIONS });
   const findings = [];
@@ -250,17 +335,19 @@ export function runStaticDesignScan(projectDir, { hasDesignMd = false } = {}) {
     const hexMatches = content.match(/#[0-9a-f]{3,6}\b/gi) ?? [];
     for (const h of hexMatches.slice(0, 40)) colorTokens.add(h.toLowerCase());
 
-    // Count glassmorphism spam
-    glassHits += (content.match(/\bbackdrop-blur(?:-sm|-md|-lg|-xl)?\b|backdrop-filter\s*:\s*blur/gi) ?? []).length;
+    // Count glassmorphism spam (skip vendor-prefixed duplicates like -webkit-backdrop-filter)
+    glassHits += (content.match(/\bbackdrop-blur(?:-sm|-md|-lg|-xl)?\b|(?<!-webkit-|-(?:moz|ms|o)-)backdrop-filter\s*:\s*blur/gi) ?? []).length;
 
     // Count emoji decorative icons
     emojiHits += (content.match(/[🚀✨⚡🔥🎯💎🤖🌟]/g) ?? []).length;
+
+    const pairedDisplay = hasPairedDisplayFont(content);
 
     // Rule checks
     const lines = content.split(/\r?\n/);
     for (const rule of SLOP_RULES) {
       if (!rule.exts.includes(ext)) continue;
-      if (rule.id === "SLOP-TYPE-01" && hasDesignMd) continue; // Respect declared DESIGN.md
+      if (rule.id === "SLOP-TYPE-01" && (hasDesignMd || pairedDisplay)) continue;
       for (let i = 0; i < lines.length; i++) {
         const lineText = lines[i];
         if (/^\s*\/\//.test(lineText)) continue;
@@ -277,6 +364,9 @@ export function runStaticDesignScan(projectDir, { hasDesignMd = false } = {}) {
       }
     }
 
+    if ([".css", ".html", ".htm"].includes(ext)) {
+      findings.push(...checkRootTokenContrast(content, relPath));
+    }
     if ([".html", ".htm", ".jsx", ".tsx", ".vue"].includes(ext)) {
       findings.push(...checkHeadingHierarchy(content, relPath));
       findings.push(...checkInlineContrastPairs(content, relPath));

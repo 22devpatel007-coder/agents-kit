@@ -101,3 +101,105 @@ test("detectStack identifies MERN monorepo and vanilla projects accurately", () 
     fs.rmSync(tmpVanilla, { recursive: true, force: true });
   }
 });
+
+test("detectSecretsInText catches multi-line PEM private key blocks with accurate line number", () => {
+  const pem = [
+    "const header = 'ok';",
+    "const comment = 'line2';",
+    "const key = `-----BEGIN RSA PRIVATE KEY-----",
+    "MIIEowIBAAKCAQEA1234567890",
+    "-----END RSA PRIVATE KEY-----`;",
+  ].join("\n");
+  const hits = detectSecretsInText(pem);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].kind, "private-key-block");
+  assert.equal(hits[0].line, 3);
+
+  const redacted = redactSecrets(pem);
+  assert.equal(detectSecretsInText(redacted).length, 0);
+});
+
+test("evaluateScopeGuard scans newly created untracked files for forbidden suppressions", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fqa-untracked-"));
+  try {
+    fs.writeFileSync(path.join(tmp, "new-helper.ts"), "// @ts-ignore\nexport const x = 1;\n", "utf8");
+    const res = evaluateScopeGuard(
+      { files: [], untrackedFiles: ["new-helper.ts"], filesChanged: 1, totalLines: 2, rawDiff: "" },
+      { cwd: tmp, maxDiffLines: 300, maxFilesChanged: 8 }
+    );
+    assert.equal(res.ok, false);
+    assert.ok(res.violations.some((v) => v.includes("new-helper.ts") && v.includes("ts-ignore")));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("audit.mjs catches broader innerHTML/outerHTML/insertAdjacentHTML and balanced JSX hydration risk", async () => {
+  const { runStaticScan } = await import("../scripts/audit.mjs");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fqa-audit-fixes-"));
+  try {
+    fs.writeFileSync(
+      path.join(tmp, "app.js"),
+      [
+        'el.innerHTML = "<div>" + userName;',
+        "el.innerHTML = userHtml;",
+        "el.outerHTML = dynamicCard;",
+        'el.insertAdjacentHTML("beforeend", userRow);',
+        'el.innerHTML = "<p>static</p>";', // must NOT flag pure static literal
+      ].join("\n"),
+      "utf8"
+    );
+    const vanillaHits = runStaticScan(tmp, ["vanilla-web"]).filter((f) => f.ruleId === "VANILLA-01-INNER-HTML");
+    assert.equal(vanillaHits.length, 4);
+
+    const tmpNext = fs.mkdtempSync(path.join(os.tmpdir(), "fqa-next-hyd-"));
+    try {
+      fs.writeFileSync(path.join(tmpNext, "package.json"), JSON.stringify({ dependencies: { next: "15.0.0", react: "19.0.0" } }));
+      fs.mkdirSync(path.join(tmpNext, "app"), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpNext, "app/Widget.tsx"),
+        [
+          "export function Widget() {",
+          "  const items = [1, 2].map((n) => (n + 1));",
+          "  return (",
+          "    <div>",
+          "      <span>{items.join(',')}</span>",
+          "      <button onClick={() => localStorage.setItem('k', 'v')}>Save</button>",
+          "      <time>{Date.now()}</time>",
+          "    </div>",
+          "  );",
+          "}",
+        ].join("\n"),
+        "utf8"
+      );
+      const hydHits = runStaticScan(tmpNext, ["nextjs", "react-mern"]).filter((f) => f.ruleId === "NEXT-02-HYDRATION-RISK");
+      assert.equal(hydHits.length, 1);
+      assert.equal(hydHits[0].line, 7);
+    } finally {
+      fs.rmSync(tmpNext, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("custom CLI adapter shell-quotes model and role placeholders safely", async () => {
+  const { runAdapterWithMeta } = await import("../adapters/cli-runner.mjs");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fqa-shell-"));
+  const marker = path.join(tmp, "injected");
+  try {
+    const res = await runAdapterWithMeta({
+      adapter: "custom",
+      prompt: "hello",
+      cwd: tmp,
+      mode: "read",
+      role: "hunter",
+      model: `safe; touch ${marker}`,
+      customCmd: "node -e \"console.log(process.argv[1])\" {{model}}",
+    });
+    assert.equal(fs.existsSync(marker), false, "shell injection marker must NOT be created");
+    assert.match(res.raw, /safe; touch/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
