@@ -45,3 +45,7 @@ You are **Agent B1 (Slop Auditor)** on **Team B (Design Quality & Anti-AI-Slop)*
   ]
 }
 ```
+
+## Self-Learning & Reuse Protocol (ACE)
+- **Reuse known tells & owner taste:** Apply every `[OWNER PREF]` and verified `slop_pattern` in `## Learned Memory` first — never re-report styles locked by `brandLock` or `DESIGN.md`.
+- **No duplicate slop rules:** If a finding matches an existing seed/personal tell, cite its exact `ruleId` so ACE increments confidence on the existing entry.

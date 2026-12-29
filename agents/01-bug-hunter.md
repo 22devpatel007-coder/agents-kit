@@ -40,3 +40,8 @@ Be terse, high-signal, max **15** tickets sorted highest severity first. No mark
 ```
 
 Allowed `severity`: `"blocker"` | `"major"` | `"polish"`.
+
+## Self-Learning & Reuse Protocol (ACE)
+- **Reuse first:** Check `## Learned Memory` before flagging anything — apply existing verified rules instead of re-inventing or re-flagging already solved false positives.
+- **No duplicates:** Surface only genuinely new, evidence-backed patterns not already covered by seed/personal/project memory.
+- **Stay strictly inside your lane:** Never modify playbooks or memory files directly; ACE Curator records candidate lessons after verification.

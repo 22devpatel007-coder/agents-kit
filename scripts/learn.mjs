@@ -34,7 +34,7 @@ function appendToPlaybook(kitDir, lesson) {
     ``,
     `## ${lesson.ruleId} — Learned (${lesson.id})`,
     `- **DON'T:** ${lesson.trigger || "Repeat the flagged anti-pattern."}`,
-    `- **WHY:** Promoted from verified run evidence (${lesson.evidence || "local trace"}, helpfulCount=${lesson.helpfulCount}).`,
+    `- **WHY:** Promoted from verified run evidence (${lesson.evidence || lesson.source || "local trace"}, helpfulCount=${lesson.helpfulCount}).`,
     `- **DO:** ${lesson.lesson}`,
     `- **SKIP WHEN:** Explicitly overridden in PROJECT_RULES.md / DESIGN.md.`,
     ``,
@@ -43,26 +43,32 @@ function appendToPlaybook(kitDir, lesson) {
   return target;
 }
 
-function main() {
-  const args = process.argv.slice(2);
+export function runLearnCli(args = process.argv.slice(2)) {
   const cmd = args[0] || "stats";
   const projectDir = path.resolve(getFlag(args, "--dir", process.cwd()));
+  const memoryDir = getFlag(args, "--memory-dir", "");
   const scope = getFlag(args, "--scope", "global");
-  const { globalPath, projectPath, ownerPath } = getMemoryPaths({ kitDir: KIT_DIR, projectDir });
+  const { personalDir, globalPath, projectPath, ownerPath } = getMemoryPaths({
+    kitDir: KIT_DIR,
+    projectDir,
+    memoryDir: memoryDir || undefined,
+  });
   const targetPath = scope === "project" ? projectPath : globalPath;
 
   if (cmd === "stats") {
-    console.log(JSON.stringify(getMemoryStats({ kitDir: KIT_DIR, projectDir }), null, 2));
+    console.log(JSON.stringify(getMemoryStats({ kitDir: KIT_DIR, projectDir, memoryDir: memoryDir || undefined }), null, 2));
     return;
   }
 
   if (cmd === "list") {
-    const snap = snapshotMemories({ kitDir: KIT_DIR, projectDir });
+    const snap = snapshotMemories({ kitDir: KIT_DIR, projectDir, memoryDir: memoryDir || undefined });
     const statusFilter = getFlag(args, "--status", "");
     const teamFilter = getFlag(args, "--team", "");
+    const scopeFilter = getFlag(args, "--scope-filter", "");
     const rows = snap.lessons.filter((l) => {
       if (statusFilter && l.status !== statusFilter) return false;
       if (teamFilter && l.team !== teamFilter) return false;
+      if (scopeFilter && l.scope !== scopeFilter) return false;
       return true;
     });
     if (!rows.length) {
@@ -70,7 +76,7 @@ function main() {
       return;
     }
     for (const l of rows) {
-      console.log(`[${l.status.toUpperCase()}] ${l.id} (scope=${l.scope}, team=${l.team}, stack=${l.stack}, rule=${l.ruleId}, +${l.helpfulCount}/-${l.harmfulCount})`);
+      console.log(`[${l.status.toUpperCase()}] ${l.id} (scope=${l.scope}, team=${l.team}, stack=${l.stack}, rule=${l.ruleId}, +${l.helpfulCount ?? 1}/-${l.harmfulCount ?? 0})`);
       console.log(`  ${l.lesson}`);
     }
     return;
@@ -78,7 +84,7 @@ function main() {
 
   if (cmd === "approve" || cmd === "reject") {
     const id = args[1];
-    if (!id) throw new Error(`Usage: learn.mjs ${cmd} <MEM-ID> [--scope global|project] [--note "..."]`);
+    if (!id) throw new Error(`Usage: frontend-qa learn ${cmd} <MEM-ID> [--note "..."]`);
     const note = getFlag(args, "--note", "");
     const status = cmd === "approve" ? "verified" : "rejected";
     let res = setLessonStatus(globalPath, id, status, { note });
@@ -90,7 +96,9 @@ function main() {
 
   if (cmd === "add") {
     const lesson = getFlag(args, "--lesson", "");
-    if (!lesson) throw new Error('Usage: learn.mjs add --team A|B --stack <name> --rule <id> --type <type> --lesson "..."');
+    if (!lesson) throw new Error('Usage: frontend-qa learn add --team A|B --stack <name> --rule <id> --type <type> --lesson "..."');
+    const snap = snapshotMemories({ kitDir: KIT_DIR, projectDir, memoryDir: memoryDir || undefined });
+    const seedLessons = snap.lessons.filter((l) => l.scope === "seed");
     const res = recordLesson(
       targetPath,
       {
@@ -104,8 +112,9 @@ function main() {
         lesson,
         evidence: getFlag(args, "--evidence", "owner-input"),
         status: "verified",
+        forceNew: args.includes("--force"),
       },
-      { scope }
+      { scope, seedLessons }
     );
     console.log(JSON.stringify(res, null, 2));
     return;
@@ -113,7 +122,7 @@ function main() {
 
   if (cmd === "pref") {
     const text = args.slice(1).join(" ").trim();
-    if (!text) throw new Error('Usage: learn.mjs pref "Prefer warm off-white surfaces and 1px borders"');
+    if (!text) throw new Error('Usage: frontend-qa learn pref "Prefer crisp 1px borders and single accent color"');
     console.log(JSON.stringify(addOwnerDesignPreference(ownerPath, text), null, 2));
     return;
   }
@@ -121,7 +130,7 @@ function main() {
   if (cmd === "rank") {
     const winner = getFlag(args, "--winner", "");
     if (!["A", "B", "TIE"].includes(winner.toUpperCase())) {
-      throw new Error("Usage: learn.mjs rank --run <id> --winner A|B|TIE [--note '...']");
+      throw new Error("Usage: frontend-qa learn rank --run <id> --winner A|B|TIE [--note '...']");
     }
     const profile = recordOwnerRanking(ownerPath, {
       runId: getFlag(args, "--run", ""),
@@ -136,8 +145,8 @@ function main() {
 
   if (cmd === "promote") {
     const id = args[1];
-    if (!id) throw new Error("Usage: learn.mjs promote <MEM-ID>");
-    const snap = snapshotMemories({ kitDir: KIT_DIR, projectDir });
+    if (!id) throw new Error("Usage: frontend-qa learn promote <MEM-ID>");
+    const snap = snapshotMemories({ kitDir: KIT_DIR, projectDir, memoryDir: memoryDir || undefined });
     const lesson = snap.lessons.find((l) => l.id === id);
     if (!lesson) throw new Error(`Lesson ${id} not found.`);
     if (lesson.status !== "verified") {
@@ -153,8 +162,30 @@ function main() {
       spawnSync("git", ["checkout", "--", playbookFile], { cwd: KIT_DIR });
       throw new Error(`Promotion reverted: eval/test failed after adding ${id}.`);
     }
-    markLessonPromoted(lesson.scope === "project" ? projectPath : globalPath, id);
+    if (lesson.scope !== "seed") {
+      markLessonPromoted(lesson.scope === "project" ? projectPath : globalPath, id);
+    }
     console.log(`Promoted ${id} -> ${playbookFile} (eval + tests passed).`);
+    return;
+  }
+
+  if (cmd === "sync") {
+    if (!fs.existsSync(path.join(personalDir, ".git"))) {
+      throw new Error(
+        `Personal memory dir "${personalDir}" is not a git repo yet.\nInitialize it with a PRIVATE GitHub repo:\n  mkdir -p "${personalDir}" && git -C "${personalDir}" init && git -C "${personalDir}" remote add origin <your-private-repo-url>`
+      );
+    }
+    const pull = spawnSync("git", ["pull", "--rebase"], { cwd: personalDir, encoding: "utf8" });
+    if (pull.status !== 0 && !/couldn't find remote ref|no tracking/i.test(pull.stderr)) {
+      throw new Error(`git pull failed: ${pull.stderr}`);
+    }
+    spawnSync("git", ["add", "playbook-deltas.json", "owner-profile.json"], { cwd: personalDir });
+    const commit = spawnSync("git", ["commit", "-m", "chore(memory): sync personal QA/Design lessons"], { cwd: personalDir, encoding: "utf8" });
+    const push = spawnSync("git", ["push"], { cwd: personalDir, encoding: "utf8" });
+    if (push.status !== 0 && !/nothing to commit/i.test(commit.stdout + commit.stderr)) {
+      throw new Error(`git push failed: ${push.stderr}`);
+    }
+    console.log(`Synced personal memory at ${personalDir}.`);
     return;
   }
 
@@ -163,7 +194,7 @@ function main() {
     console.log(
       JSON.stringify(
         {
-          global: pruneStaleLessons(globalPath, { maxAgeDays: days }),
+          personal: pruneStaleLessons(globalPath, { maxAgeDays: days }),
           project: projectPath ? pruneStaleLessons(projectPath, { maxAgeDays: days }) : null,
         },
         null,
@@ -173,12 +204,12 @@ function main() {
     return;
   }
 
-  console.log("Usage: learn.mjs <stats|list|approve|reject|add|pref|rank|promote|prune> [options]");
+  console.log("Usage: frontend-qa learn <stats|list|approve|reject|add|pref|rank|promote|sync|prune> [options]");
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    main();
+    runLearnCli(process.argv.slice(2));
   } catch (err) {
     console.error(`[learn error] ${err.message}`);
     process.exit(1);
